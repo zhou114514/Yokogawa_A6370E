@@ -19,6 +19,9 @@ class MyPlot(pg.GraphicsLayoutWidget):
         self.dataDict = dataDict
 
         self.dataLen = dataLen
+        self.autorange_counter = 0  # 计数器，控制autoRange调用频率
+        self.autorange_interval = 20  # 每20次更新才调用一次autoRange
+        
         for k, v in dataDict.items():
             self.posDict[k] = 0
             if type(v) == list:
@@ -27,6 +30,9 @@ class MyPlot(pg.GraphicsLayoutWidget):
                 self.dataDict[k] = v
 
         self.plot1 = self.addPlot()
+        self.plot1.enableAutoRange(axis='y', enable=True)  # 只启用Y轴自动范围
+        self.plot1.setAutoVisible(y=True)
+        
         key = list(self.dataDict.keys())[self.NowPlotNo]
         self.plot1.setTitle(key, **{"font-family": "微软雅黑", 'font-size': '12pt'})
         self.update_signal.connect(self.updateData)
@@ -60,7 +66,12 @@ class MyPlot(pg.GraphicsLayoutWidget):
         data1 = self.dataDict[key]
         self.curve.setData(data1)
         self.curve.setPos(self.posDict[key], 0)
-        self.plot1.autoRange()
+        
+        # 优化：降低autoRange调用频率，显著提升性能
+        self.autorange_counter += 1
+        if self.autorange_counter >= self.autorange_interval:
+            self.plot1.autoRange()
+            self.autorange_counter = 0
 
     def clearData(self):
         for k, v in self.dataDict.items():

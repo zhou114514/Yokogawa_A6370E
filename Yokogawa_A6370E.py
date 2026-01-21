@@ -83,6 +83,7 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
         self.read_thread = threading.Thread(target=self.data_thread)
         self.tab = None
         self.model = QStandardItemModel()
+        self.table_items = {}  # 缓存表格items，避免重复创建
         self.tabInit()
         d = {"SMSR":[]}
         self.Plot = MyPlot(d, 5000)
@@ -218,6 +219,7 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
     def clean_data(self):
         self.update_info("清除数据")
         self.model.clear()
+        self.table_items.clear()  # 清除缓存，下次更新时会重新初始化
         self.Plot.clearData()
         self.datas = {"SMSR":{"当前值":-1, "最小值":-1, "最大值":-1, "sum":0, "平均值":-1, "采样数":0}, \
              "OSNR":{"当前值":-1, "最小值":-1, "最大值":-1, "sum":0, "平均值":-1, "采样数":0}, \
@@ -394,47 +396,57 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
         if not os.path.exists("./Record"):
             os.mkdir("./Record")
         
-        # 使用更高效的循环结构
-        batch_size = 100  # 每处理10个数据点更新一次UI
-        data_buffer = 0
-        # c = 0
-        start_time = time.time() * 1000
-        # a = time.time() * 1000
+        # 优化的更新策略
+        table_update_interval = 0.5  # 表格更新间隔（秒）- 降低频率减少卡顿
+        plot_update_interval = 0.2  # 图表更新间隔（秒）- 20Hz刷新率
+        
+        last_table_update = time.perf_counter()
+        last_plot_update = time.perf_counter()
+        data_fetch_interval = 0.008  # 8ms数据获取间隔
+        last_fetch_time = time.perf_counter()
+        
         while self.isconnected and self.continue_reading:
-            now_time = time.time() * 1000
-            # if now_time - a >= 1000:
-            #     print(f"Data rate: {c}Hz")
-            #     c = 0
-            #     a = now_time
-            if now_time - start_time >= 8:
-                start_time = now_time
-                try:
-                    start_time = time.perf_counter()
+            try:
+                current_time = time.perf_counter()
+                
+                # 控制数据获取频率
+                if current_time - last_fetch_time < data_fetch_interval:
+                    time.sleep(0.001)  # 短暂休眠，避免CPU占用过高
+                    continue
+                
+                last_fetch_time = current_time
+                
+                # 获取数据
+                data = self.getdata()
+                if data is None:
+                    continue
                     
-                    # 获取数据
-                    data = self.getdata()
-                    if data is None:
-                        continue
-                    # c += 1
-                        
-                    # 快速转换数据
-                    data = [float(x) for x in data.split(",")]
-                    data_buffer += 1
+                # 快速转换数据
+                data = [float(x) for x in data.split(",")]
+                
+                # 处理数据（更新内部数据结构）
+                self.handler_data.emit(data)
+                
+                # 记录模式下保存数据
+                if self.isrecording:
+                    self.save_signal.emit()
+                
+                # 按时间间隔更新UI组件
+                current_time = time.perf_counter()
+                
+                # 更新图表（频率较高）
+                if self.isrecording and (current_time - last_plot_update >= plot_update_interval):
+                    self.updatePlot.emit()
+                    last_plot_update = current_time
+                
+                # 更新表格（频率较低，减少卡顿）
+                if current_time - last_table_update >= table_update_interval:
+                    self.tab_update_signal.emit()
+                    last_table_update = current_time
                     
-                    # 处理数据
-                    self.handler_data.emit(data)
-                    if self.isrecording:
-                        self.save_signal.emit()
-                    
-                    # 批量处理记录和绘图
-                    if data_buffer >= batch_size:
-                        self.tab_update_signal.emit()
-                        if self.isrecording:
-                            self.updatePlot.emit()
-                        data_buffer = 0
-                except Exception as e:
-                    print(f"Error in data thread: {e}")
-                    break
+            except Exception as e:
+                print(f"Error in data thread: {e}")
+                break
 
     def data_handler(self, data):
         # 预计算转换因子
@@ -470,27 +482,86 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
     #                 self.tab.setItem(self.item[key], self.header[key1], QStandardItem("{:.4f}".format(value1)))
 
     def update_tab(self):
-        """更新表格数据"""
-        # 清空现有数据但保留表头
+        """更新表格数据 - 优化版本：增量更新"""
+        # 如果是第一次初始化表格
+        if self.model.rowCount() == 0:
+            self._init_table()
+        else:
+            # 增量更新：只更新变化的单元格
+            self._update_table_cells()
+    
+    def _init_table(self):
+        """初始化表格结构（仅第一次调用）"""
         self.model.clear()
+        self.table_items.clear()
         
-        # 设置表头 (水平: 指标名称，垂直: 统计项)
-        headers = ['指标'] + list(self.datas[next(iter(self.datas))].keys())
+        # 设置表头
+        stat_keys = list(self.datas[next(iter(self.datas))].keys())
+        headers = ['指标'] + stat_keys
         self.model.setHorizontalHeaderLabels(headers)
         
-        # 填充数据
-        for param_name, values in self.datas.items():
-            row_items = [QStandardItem(param_name)]  # 第一列显示参数名
-            for stat_name, value in values.items():
-                item = QStandardItem(str(value))
+        # 创建所有单元格并缓存引用
+        for row_idx, (param_name, values) in enumerate(self.datas.items()):
+            row_items = []
+            
+            # 第一列：参数名
+            name_item = QStandardItem(param_name)
+            name_item.setTextAlignment(Qt.AlignCenter)
+            name_item.setEditable(False)
+            row_items.append(name_item)
+            
+            # 其他列：统计值
+            self.table_items[param_name] = {}
+            for col_idx, (stat_name, value) in enumerate(values.items()):
+                item = QStandardItem()
                 item.setTextAlignment(Qt.AlignCenter)
                 item.setEditable(False)
                 
+                # 格式化显示
                 if isinstance(value, float):
                     item.setData("%.4f" % value, Qt.DisplayRole)
+                else:
+                    item.setData(str(value), Qt.DisplayRole)
                 
                 row_items.append(item)
+                # 缓存item引用，用于后续快速更新
+                self.table_items[param_name][stat_name] = item
+            
             self.model.appendRow(row_items)
+    
+    def _update_table_cells(self):
+        """增量更新表格单元格（只更新数据，不重建UI）"""
+        # 暂时阻塞信号，批量更新后一次性触发重绘
+        self.model.blockSignals(True)
+        
+        try:
+            for param_name, values in self.datas.items():
+                if param_name not in self.table_items:
+                    continue
+                    
+                for stat_name, value in values.items():
+                    if stat_name not in self.table_items[param_name]:
+                        continue
+                        
+                    item = self.table_items[param_name][stat_name]
+                    
+                    # 只在值真正变化时更新
+                    if isinstance(value, float):
+                        new_text = "%.4f" % value
+                    else:
+                        new_text = str(value)
+                    
+                    # 避免不必要的UI更新
+                    if item.text() != new_text:
+                        item.setData(new_text, Qt.DisplayRole)
+        finally:
+            # 恢复信号，一次性触发视图更新
+            self.model.blockSignals(False)
+            # 手动通知视图数据已改变
+            self.model.dataChanged.emit(
+                self.model.index(0, 0),
+                self.model.index(self.model.rowCount()-1, self.model.columnCount()-1)
+            )
 
     # def updatePlot_callback(self):
     #     d = {}
