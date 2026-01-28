@@ -14,14 +14,16 @@ class TCPClient(QThread):
     datasignal = pyqtSignal(str)  # 数据信号
     data_queue = Queue()  # 数据队列
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, timeout=5):
         super().__init__()
         self.host = host
         self.port = int(port)
         self.running = False
         self.flag = False
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.settimeout(timeout)  # 设置连接超时时间
         self.lock = threading.Lock()
+        self.connect_error = None  # 存储连接错误信息
 
     def start(self):
         self.running = True
@@ -31,6 +33,7 @@ class TCPClient(QThread):
         try:
             self.socket.connect((self.host, self.port))
             print("Connected to server")
+            self.socket.settimeout(None)  # 连接成功后取消超时限制
             while self.running:
                 self.flag = True
                 data = self.socket.recv(1024).decode('ascii')  # Buffer size is 1024 bytes
@@ -42,10 +45,21 @@ class TCPClient(QThread):
                     messages = data.split("\r\n")
                     for message in messages[:-1]:
                         self.data_queue.put(message)
+        except socket.timeout:
+            self.connect_error = "连接超时：请检查设备是否开机、网线是否连接或IP地址是否正确"
+            print(self.connect_error)
         except ConnectionRefusedError:
-            print("服务端连接失败，请检查网络连接或服务端是否启动")  # 警告信号
+            self.connect_error = "连接被拒绝：设备端口未开放或服务未启动"
+            print(self.connect_error)
+        except OSError as e:
+            if e.errno == 10065 or "unreachable" in str(e).lower():
+                self.connect_error = "网络不可达：请检查设备IP和本机IP是否在同一网段"
+            else:
+                self.connect_error = f"网络错误：{str(e)}"
+            print(self.connect_error)
         except Exception as e:
-            print("服务端连接异常，请检查网络连接或服务端是否启动")  # 警告信号
+            self.connect_error = f"连接异常：{str(e)}"
+            print(self.connect_error)
 
     def write(self, data):
         with self.lock:    
