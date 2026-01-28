@@ -819,10 +819,10 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
 
     def showAbout(self):
         # 读取 CSV 文件
-        if not os.path.exists("Confiles\\更新内容.csv"):
+        if not os.path.exists("更新内容.csv"):
             df = pd.DataFrame(columns=["版本号", "更新内容"])
         else:
-            df = pd.read_csv("Confiles\\更新内容.csv", header=None, names=["版本号", "更新内容"])
+            df = pd.read_csv("更新内容.csv", header=None, names=["版本号", "更新内容"])
         # 将 DataFrame 转换为 HTML 表格字符串
         html_table = df.to_html(index=False, border=1)
         # 创建关于窗口
