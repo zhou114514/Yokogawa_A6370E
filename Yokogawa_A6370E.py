@@ -11,8 +11,8 @@ from datetime import datetime
 
 from PyQt5 import QtWidgets, QtCore, QtGui
 from PyQt5.QtGui import QStandardItemModel, QStandardItem, QBrush
-from PyQt5.QtWidgets import QMessageBox, QTableView, QHeaderView
-from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QMessageBox, QTableView, QHeaderView, QProgressDialog
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from Ui_ControlTab import Ui_MainWindow
 from tool import *
 from TCPClient import TCPClient
@@ -27,6 +27,96 @@ else:
 VERSION = "Unknown" if not os.path.exists("更新内容.csv") or \
     pd.read_csv("更新内容.csv", header=None, index_col=None).iloc[-1, 0] is None \
     else pd.read_csv("更新内容.csv", header=None, index_col=None).iloc[-1, 0]
+
+
+class DeviceConnectThread(QThread):
+    """设备连接线程，避免阻塞主界面"""
+    connect_success = pyqtSignal()  # 连接成功信号
+    connect_failed = pyqtSignal(str)  # 连接失败信号，携带错误信息
+    connect_progress = pyqtSignal(str)  # 连接进度信号
+    
+    def __init__(self, parent, address, port):
+        super().__init__()
+        self.parent = parent
+        self.address = address
+        self.port = port
+        self.device = None
+        
+    def run(self):
+        """在后台线程中执行连接操作"""
+        try:
+            self.connect_progress.emit("正在连接设备...")
+            
+            # 创建TCP客户端并连接
+            self.device = TCPClient(self.address, self.port, timeout=5)
+            self.device.start()
+            
+            # 等待连接完成或失败（最多等待6秒）
+            max_wait_time = 6.0
+            start_time = time.time()
+            while time.time() - start_time < max_wait_time:
+                # 检查连接是否失败
+                if self.device.connect_error is not None:
+                    error_msg = self.device.connect_error
+                    self.connect_failed.emit(error_msg)
+                    return
+                
+                # 检查连接是否成功（flag为True表示已连接）
+                if self.device.flag:
+                    break
+                    
+                time.sleep(0.1)
+            
+            # 超时检查
+            if not self.device.flag:
+                error_msg = "连接超时：请检查设备是否开机、网线是否连接或IP地址是否正确"
+                self.connect_failed.emit(error_msg)
+                return
+            
+            self.connect_progress.emit("正在认证...")
+            
+            # 连接成功，继续认证
+            self.device.write("OPEN \"anonymous\"")
+            buffer = self.device.read(timeout=3)
+            
+            if buffer is None:
+                error_msg = "设备无响应：连接已建立但设备未返回数据"
+                self.connect_failed.emit(error_msg)
+                return
+                
+            print(buffer)
+            if "AUTHENTICATE CRAM-MD5." in buffer:
+                self.device.write("a")
+            buffer = self.device.read(timeout=3)
+            
+            if buffer is None:
+                error_msg = "认证超时：设备未响应认证请求"
+                self.connect_failed.emit(error_msg)
+                return
+                
+            print(buffer)
+            if "ready" in buffer:
+                self.connect_progress.emit("正在初始化设备...")
+                
+                # 将device对象传递给父类
+                self.parent.device = self.device
+                self.parent.isconnected = True
+                
+                # 初始化设备
+                self.parent.set_calculateMode("DFBLd")
+                self.parent.calculate_data()
+                data = self.parent.getdata()
+                if data:
+                    self.parent.handler_data.emit([float(i) for i in data.split(",")])
+                
+                self.connect_success.emit()
+            else:
+                error_msg = "认证失败：设备返回异常响应"
+                self.connect_failed.emit(error_msg)
+                
+        except Exception as e:
+            self.connect_failed.emit(f"连接异常：{str(e)}")
+
 
 class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
     """
@@ -100,6 +190,10 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
         self.version.clicked.connect(self.showAbout)
         self.setWindowTitle("横河光谱仪控制台 " + VERSION)
         self.tab_update_signal.emit()
+        
+        # 连接线程相关
+        self.connect_thread = None
+        self.progress_dialog = None
 
     def AutoControl(self, data):
         try:
@@ -321,43 +415,132 @@ class Yokogawa_A6370E(QtWidgets.QMainWindow, Ui_MainWindow):
             return None
 
     def connect_to_device(self):
-        try:
-            result =  self.connect_control()
-            if result[0]:
-                QMessageBox.information(self, "连接成功", "连接成功！", QMessageBox.Yes)
-                return True
-            else:
-                QMessageBox.warning(self, "连接失败", "连接失败！", QMessageBox.Yes)
-                return False
-        except Exception as e:
-            QMessageBox.warning(self, "连接失败", f"连接失败！\n{e}", QMessageBox.Yes)
-            print(e)
-            return False
+        """启动连接线程，不阻塞主界面"""
+        if self.isconnected:
+            QMessageBox.information(self, "提示", "设备已连接！", QMessageBox.Yes)
+            return
+        
+        # 禁用连接按钮，防止重复点击
+        self.Connect_Btn.setEnabled(False)
+        
+        # 创建进度对话框
+        self.progress_dialog = QProgressDialog("正在连接设备...", "取消", 0, 0, self)
+        self.progress_dialog.setWindowTitle("连接中")
+        self.progress_dialog.setWindowModality(Qt.WindowModal)
+        self.progress_dialog.setCancelButton(None)  # 不显示取消按钮
+        self.progress_dialog.setMinimumDuration(0)  # 立即显示
+        self.progress_dialog.show()
+        
+        # 创建并启动连接线程
+        self.connect_thread = DeviceConnectThread(self, self.address, self.port)
+        self.connect_thread.connect_success.connect(self.on_connect_success)
+        self.connect_thread.connect_failed.connect(self.on_connect_failed)
+        self.connect_thread.connect_progress.connect(self.on_connect_progress)
+        self.connect_thread.start()
+    
+    def on_connect_progress(self, message):
+        """更新连接进度"""
+        if self.progress_dialog:
+            self.progress_dialog.setLabelText(message)
+    
+    def on_connect_success(self):
+        """连接成功的回调"""
+        # 关闭进度对话框
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
+        
+        # 启用按钮
+        self.enable_btn()
+        self.Connect_Btn.setEnabled(True)
+        
+        # 更新界面
+        self.tab_update_signal.emit()
+        self.update_info("连接成功")
+        
+        # 显示成功提示
+        QMessageBox.information(self, "连接成功", "设备连接成功！", QMessageBox.Yes)
+    
+    def on_connect_failed(self, error_msg):
+        """连接失败的回调"""
+        # 关闭进度对话框
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
+        
+        # 重新启用连接按钮
+        self.Connect_Btn.setEnabled(True)
+        
+        # 更新日志
+        self.update_info(f"连接失败：{error_msg}")
+        
+        # 显示错误提示
+        QMessageBox.warning(self, "连接失败", f"{error_msg}", QMessageBox.Yes)
     
     def connect_control(self):
+        """同步版本的连接方法，用于远程API调用"""
         if not self.isconnected:
-            self.device = TCPClient(self.address, self.port)
+            self.device = TCPClient(self.address, self.port, timeout=5)  # 设置5秒超时
             self.device.start()
+            
+            # 等待连接完成或失败（最多等待6秒）
+            max_wait_time = 6.0
+            start_time = time.time()
+            while time.time() - start_time < max_wait_time:
+                # 检查连接是否失败
+                if self.device.connect_error is not None:
+                    error_msg = self.device.connect_error
+                    self.update_info(f"连接失败：{error_msg}")
+                    return [False, "", error_msg]
+                
+                # 检查连接是否成功（flag为True表示已连接）
+                if self.device.flag:
+                    break
+                    
+                time.sleep(0.1)
+            
+            # 超时检查
+            if not self.device.flag:
+                error_msg = "连接超时：请检查设备是否开机、网线是否连接或IP地址是否正确"
+                self.update_info(error_msg)
+                return [False, "", error_msg]
+            
+            # 连接成功，继续认证
             self.device.write("OPEN \"anonymous\"")
-            buffer = self.device.read()
+            buffer = self.device.read(timeout=3)  # 设置3秒读取超时
+            
+            if buffer is None:
+                error_msg = "设备无响应：连接已建立但设备未返回数据"
+                self.update_info(error_msg)
+                return [False, "", error_msg]
+                
             print(buffer)
             if "AUTHENTICATE CRAM-MD5." in buffer:
                 self.device.write("a")
-            buffer = self.device.read()
+            buffer = self.device.read(timeout=3)
+            
+            if buffer is None:
+                error_msg = "认证超时：设备未响应认证请求"
+                self.update_info(error_msg)
+                return [False, "", error_msg]
+                
             print(buffer)
             if "ready" in buffer:
                 self.isconnected = True
                 print("Connected to AQ6370")
                 self.set_calculateMode("DFBLd")
                 self.calculate_data()
-                self.handler_data.emit([float(i) for i in self.getdata().split(",")])
+                data = self.getdata()
+                if data:
+                    self.handler_data.emit([float(i) for i in data.split(",")])
                 self.tab_update_signal.emit()
-                self.enable_btn()
+                # 注意：这里不调用enable_btn()，因为远程API调用不需要启用UI按钮
                 self.update_info("连接成功")
                 return [True, "", ""]
             else:
-                self.update_info("连接失败")
-                return [False, "", ""]
+                error_msg = "认证失败：设备返回异常响应"
+                self.update_info(error_msg)
+                return [False, "", error_msg]
         else:
             self.update_info("已连接")
             return [True, "", ""]
